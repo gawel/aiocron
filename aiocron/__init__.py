@@ -8,6 +8,8 @@ import time
 import asyncio
 import sys
 import inspect
+import hashlib
+import re
 
 
 async def null_callback(*args):
@@ -25,6 +27,55 @@ def wrap_func(func):
         return result
 
     return wrapper
+
+
+def _resolve_spec_for_func(spec, func_identifier):
+    """Resolve jenkins-like H literals in minute/hour fields using a hash of func_identifier.
+
+    Supports `H` and `H/<step>` tokens in the minute (field 0) and hour (field 1) 
+    positions. Other fields are left untouched.
+    """
+    def _hash(name, salt):
+        h = hashlib.md5((name + ":" + salt).encode("utf-8")).digest()
+        return int.from_bytes(h, "big")
+
+    def resolve_field(field_text, field_index):
+        # only apply to minute (0) and hour (1)
+        if field_index not in (0, 1):
+            return field_text
+
+        max_val = 59 if field_index == 0 else 23
+
+        def resolve_token(tok):
+            # search for H or H/<step>
+            m = re.match(r"^H(?:/(\d+))?$", tok)
+            
+            # if no match, return token as is
+            if not m: return tok
+            
+            step = m.group(1)
+            hval = _hash(func_identifier, str(field_index))
+            if step:
+                step_i = int(step)
+                start = hval % step_i
+                return f"{start}/{step_i}"
+            return str(hval % (max_val + 1))
+
+        # process comma-separated tokens in the field e.g. "1,H,10" or "H/15,30"
+        tokens = field_text.split(",")
+        return ",".join(resolve_token(t) for t in tokens)
+
+    parts = spec.split()
+    
+    # pass malformed specs without modification
+    if len(parts) < 2:
+        return spec
+    
+    # only resolve minute and hour fields (0 and 1)
+    for i in (0, 1):
+        parts[i] = resolve_field(parts[i], i)
+
+    return " ".join(parts)
 
 
 class Cron(object):
@@ -79,6 +130,20 @@ class Cron(object):
             self.time = time.time()
             self.datetime = datetime.now(self.tz)
             self.loop_time = self.loop.time()
+
+            # resolve jenkins-like H literals in minute/hour fields using
+            # a stable hash of the wrapped function name (or uuid fallback).
+            if self.func is not None and self.func is not null_callback:
+                func_identifier = (
+                    getattr(self.func, "__module__", "")
+                    + "."
+                    + getattr(self.func, "__qualname__", getattr(self.func, "__name__", ""))
+                )
+            else:
+                func_identifier = str(self.uuid)
+
+            # replace H tokens in the spec with resolved values based on func_identifier
+            self.spec = _resolve_spec_for_func(self.spec, func_identifier)
             self.cronsim = CronSim(self.spec, self.datetime)
 
     def get_next(self):
