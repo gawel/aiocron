@@ -118,6 +118,41 @@ def test_coro_next_raise():
         loop.run_until_complete(future)
 
 
+def test_overlapping_next(monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        release = asyncio.Event()
+
+        @crontab("* * * * *", start=False, loop=loop)
+        async def task(value):
+            if value == "slow":
+                await release.wait()
+                raise CustomError()
+            return value
+
+        monkeypatch.setattr(task, "get_next", loop.time)
+        slow = asyncio.create_task(task.next("slow"))
+        fast = asyncio.create_task(task.next("fast"))
+        assert await asyncio.wait_for(fast, 1) == "fast"
+        release.set()
+        with pytest.raises(CustomError):
+            await asyncio.wait_for(slow, 1)
+
+    asyncio.run(run())
+
+
+def test_stop_cancels_queued_next_calls():
+    async def run():
+        task = crontab("* * * * *", start=False)
+        waiters = [asyncio.create_task(task.next()) for _ in range(2)]
+        await asyncio.sleep(0)
+        task.stop()
+        await asyncio.sleep(0)
+        assert all(waiter.cancelled() for waiter in waiters)
+
+    asyncio.run(run())
+
+
 def test_next_dst(monkeypatch):
     now = datetime.datetime.now()
 

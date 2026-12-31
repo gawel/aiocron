@@ -49,7 +49,8 @@ class Cron(object):
         self.cron = wrap_func(self.func)
         self.auto_start = start
         self.uuid = uuid if uuid is not None else uuid4()
-        self.handle = self.future = self.cronsim = None
+        self.handle = self.cronsim = None
+        self._waiters = set()
         self.loop = loop if loop is not None else asyncio.get_event_loop()
         if start and self.func is not null_callback:
             self.handle = self.loop.call_soon_threadsafe(self.start)
@@ -64,14 +65,29 @@ class Cron(object):
         """Stop scheduling"""
         if self.handle is not None:
             self.handle.cancel()
-        self.handle = self.future = self.cronsim = None
+        for waiter in self._waiters:
+            waiter.cancel()
+        self.handle = self.cronsim = None
 
     async def next(self, *args):
         """yield from .next()"""
         self.initialize()
-        self.future = asyncio.Future(loop=self.loop)
-        self.handle = self.loop.call_at(self.get_next(), self.call_func, *args)
-        return await self.future
+        # Each call owns its timer. An earlier invocation may still be
+        # running when the next tick arrives.
+        waiter = self.loop.create_future()
+
+        def wake():
+            if not waiter.done():
+                waiter.set_result(None)
+
+        handle = self.loop.call_at(self.get_next(), wake)
+        self._waiters.add(waiter)
+        try:
+            await waiter
+        finally:
+            self._waiters.discard(waiter)
+            handle.cancel()
+        return await self.cron(*args)
 
     def initialize(self):
         """Initialize cronsim and related times"""
@@ -106,16 +122,9 @@ class Cron(object):
             ).add_done_callback(self.set_result)
 
     def set_result(self, result):
-        """Set future's result if needed (can be an exception).
-        Else raise if needed."""
+        """Surface exceptions from recurring calls on the event loop."""
         result = result.result()[0]
-        if self.future is not None:
-            if isinstance(result, Exception):
-                self.future.set_exception(result)
-            elif not self.future.done():
-                self.future.set_result(result)
-            self.future = None
-        elif isinstance(result, Exception):
+        if isinstance(result, Exception):
             raise result
 
     def __call__(self, func):

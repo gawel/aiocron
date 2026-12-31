@@ -1,7 +1,8 @@
 2.2 (unreleased)
 ================
 
-- Nothing changed yet.
+- Keep overlapping ``next()`` calls independent and cancel pending waits
+  when stopping a cron.
 
 
 2.1 (2025-02-14)
